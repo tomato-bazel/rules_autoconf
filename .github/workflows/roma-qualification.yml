@@ -79,7 +79,9 @@ jobs:
           resolve-native-modules: 'true'
           registries: |
             ${{ env.BAZEL_REGISTRY }}
-          build-args: "--jobs=2 //docs/..."
+          build-args: |
+            --jobs=2
+            //docs/...
           test-args: "//docs/..."
       - name: Build and test Autoconf examples with Roma
         id: examples
