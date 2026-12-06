@@ -6,14 +6,157 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ARTIFACTS: |
+    docs/defs.md.generated
+    docs/defs_doc.extract.binaryproto
+    examples/hello/config.h
+  BAZEL_REGISTRY: https://bcr.bazel.build
+
 jobs:
+  roma:
+    name: Roma
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: boston-linux-x64-roma-ci
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        id: source
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Mint Roma release-read token
+        id: roma_read
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: ${{ secrets.FASTVERK_APP_ID }}
+          private-key: ${{ secrets.FASTVERK_APP_PRIVATE_KEY }}
+          owner: tomato-bazel
+          repositories: roma
+          permission-contents: read
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Prepare isolated Roma environment
+        id: environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d "$RUNNER_TEMP/qualification-roma.XXXXXX")
+          mkdir "$scratch/home" "$scratch/bin"
+          ln -s "$(command -v gh)" "$scratch/bin/gh"
+          test -x "$JAVA_HOME/bin/javac"
+          test ! -e "$JAVA_HOME/BUILD.bazel"
+          test -x /usr/bin/gcc
+          isolated_path="$scratch/bin:$JAVA_HOME/bin:/usr/bin:/bin"
+          if PATH="$isolated_path" command -v bazel || PATH="$isolated_path" command -v bazelisk; then
+            echo "::error::Bazel must be absent from the Roma PATH."
+            exit 1
+          fi
+          printf 'home=%s\npath=%s\n' "$scratch/home" "$isolated_path" >> "$GITHUB_OUTPUT"
+      - name: Build and test with published Roma
+        id: qualification
+        uses: tomato-bazel/setup-tbzl/roma@d4198ff8b1317fa5d1f86e5b2bbe9d2d51d139ab
+        env:
+          HOME: ${{ steps.environment.outputs.home }}
+          PATH: ${{ steps.environment.outputs.path }}
+          CC: /usr/bin/gcc
+          ROMA_REPOSITORY_INPUT_ROOTS: /usr/bin:/usr/lib:/usr/include:/usr/local/include
+        with:
+          version: v0.1.0-alpha.5
+          source: 195f0694611e39d8be03514db83fa962baf196d5
+          sha256: eba5d5a3fe09b42e2e9200620c02efe97bfedfb328fa0e2928051f734eb03726
+          release-token: ${{ steps.roma_read.outputs.token }}
+          resolve-native-modules: 'true'
+          registries: |
+            ${{ env.BAZEL_REGISTRY }}
+          build-args: |
+            --jobs=2
+            //docs/...
+          test-args: "//docs/..."
+      - name: Build and test Autoconf examples with Roma
+        id: examples
+        if: ${{ !cancelled() && steps.qualification.outputs.executable != '' && steps.qualification.outputs.module-sources != '' }}
+        shell: bash
+        env:
+          HOME: ${{ steps.environment.outputs.home }}
+          PATH: ${{ steps.environment.outputs.path }}
+          CC: /usr/bin/gcc
+          ROMA_REPOSITORY_INPUT_ROOTS: /usr/bin:/usr/lib:/usr/include:/usr/local/include
+          ROMA: ${{ steps.qualification.outputs.executable }}
+          MODULE_SOURCES: ${{ steps.qualification.outputs.module-sources }}
+        run: |
+          set -euo pipefail
+          "$ROMA" build --jobs=2 --fetched "$MODULE_SOURCES" //examples/...
+          "$ROMA" test --fetched "$MODULE_SOURCES" //examples/...
+      - name: Record artifact hashes and missing paths
+        if: ${{ !cancelled() }}
+        env:
+          QUALIFICATION: ${{ steps.qualification.outcome == 'success' && steps.examples.outcome == 'success' && 'success' || 'failure' }}
+          SOURCE_CHECKOUT: ${{ steps.source.outcome }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/qualification-roma-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          mkdir -p "$evidence"
+          printf 'EVIDENCE_DIR=%s\n' "$evidence" >> "$GITHUB_ENV"
+          printf '%s\n' "$QUALIFICATION" > "$evidence/result.txt"
+          if [[ "$SOURCE_CHECKOUT" == success ]]; then
+            git rev-parse HEAD > "$evidence/commit.txt"
+          fi
+          : > "$evidence/artifacts.sha256"
+          : > "$evidence/missing.txt"
+          while IFS= read -r path; do
+            [[ -n "$path" ]] || continue
+            if [[ "$SOURCE_CHECKOUT" == success && -f "roma-out/bin/$path" ]]; then
+              (cd roma-out/bin && sha256sum -- "$path") >> "$evidence/artifacts.sha256"
+            else
+              printf '%s\n' "$path" >> "$evidence/missing.txt"
+            fi
+          done <<< "$ARTIFACTS"
+          {
+            echo "### Roma"
+            echo "Build and test outcome: $QUALIFICATION"
+            echo "Artifacts present: $(wc -l < "$evidence/artifacts.sha256")"
+            echo "Artifacts missing: $(wc -l < "$evidence/missing.txt")"
+            if [[ -s "$evidence/missing.txt" ]]; then
+              echo
+              echo 'Missing paths:'
+              sed 's/^/- /' "$evidence/missing.txt"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload Roma evidence
+        if: ${{ !cancelled() && env.EVIDENCE_DIR != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: roma-evidence-${{ github.run_attempt }}
+          path: ${{ env.EVIDENCE_DIR }}
+          retention-days: 7
+          if-no-files-found: error
+      - name: Check for missing Roma artifacts
+        if: ${{ !cancelled() && env.EVIDENCE_DIR != '' }}
+        shell: bash
+        run: |
+          if [[ -s "$EVIDENCE_DIR/missing.txt" ]]; then
+            cat "$EVIDENCE_DIR/missing.txt"
+            exit 1
+          fi
   test:
     name: bazel test //...
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest", "macos-latest"]') || fromJSON('["macos-latest"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: bazel-contrib/setup-bazel@0.10.0
