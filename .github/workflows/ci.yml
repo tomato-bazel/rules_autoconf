@@ -80,9 +80,14 @@ jobs:
           registries: |
             ${{ env.BAZEL_REGISTRY }}
           build-args: |
+            --define
+            @protobuf//bazel/toolchains:prefer_prebuilt_protoc=true
             --jobs=2
             //docs/...
-          test-args: "//docs/..."
+          test-args: |
+            --define
+            @protobuf//bazel/toolchains:prefer_prebuilt_protoc=true
+            //docs/...
       - name: Build and test Autoconf examples with Roma
         id: examples
         if: ${{ !cancelled() && steps.qualification.outputs.executable != '' && steps.qualification.outputs.module-sources != '' }}
