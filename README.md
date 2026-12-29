@@ -1,3 +1,4 @@
+<!-- Generated from //docs:README.md.tmpl. Edit that file, then: bazel run //docs:module_readme.write -->
 # rules_autoconf
 
 Bazel-native autoconf-style configuration. Replaces the autoconf+m4 shell
@@ -32,17 +33,17 @@ built on the fly, that's v0.3+ work.
 
 ## Install
 
-Add the registry to your `.bazelrc`:
+Add the registry to `.bazelrc`. Bazel asks registries in order, so keep it first:
 
 ```
-common --registry=https://registry.fastverk.com/
+common --registry=https://registry.tbzl.dev/
 common --registry=https://bcr.bazel.build/
 ```
 
-In your `MODULE.bazel`:
+Then in `MODULE.bazel`:
 
-```python
-bazel_dep(name = "rules_autoconf", version = "0.1.0")
+```starlark
+bazel_dep(name = "rules_autoconf", version = "0.1.1")
 ```
 
 ## Quick start
